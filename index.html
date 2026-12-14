@@ -4306,7 +4306,8 @@ function offerFile(name, blob, hint = '', done = null) {
     toast(`已下載：${name}（在 Safari 的「下載項目」或「檔案」App 的「下載」裡）`);
     if (offerDone) offerDone();
   };
-  const close = () => { $('fileOffer').style.display = 'none'; offerDone = null; };
+  // 關掉時把按鈕上的動作清掉：檔案（例如導覽影片）就不會一直佔著記憶體
+  const close = () => { $('fileOffer').style.display = 'none'; offerDone = null; $('foShare').onclick = $('foDl').onclick = $('foClose').onclick = null; };
   $('foClose').onclick = close;
   $('fileOffer').style.display = 'flex';
 }
@@ -4505,8 +4506,8 @@ async function beginGallery(msg) {
   await loadMusicList(true); musicApply();   // 開館那一下算是「使用者點擊」，瀏覽器才肯放音樂
   updateHints();
   if (isTouch) $('keysHint').innerHTML = store.mode === 'viewer'
-    ? '<div>左下角的圓盤：走路　手指拖曳：看四周</div><div>點一下畫：近看　兩指張開：放大鏡</div>'
-    : '<div>左下角的圓盤：走路　手指在畫面上拖曳：看四周</div><div>點一下畫：編輯、近看　點一下空的牆：掛畫　兩指張開：放大鏡</div><div>左上角：選單、館藏、展覽管理、平面圖</div>';
+    ? '<div>左下角的圓盤：走路　點兩下地板：走過去　手指拖曳：看四周</div><div>點一下畫：近看　兩指張開：拉近</div>'
+    : '<div>左下角的圓盤：走路　點兩下地板：走過去　手指拖曳：看四周</div><div>點一下畫：編輯、近看　點一下空的牆：掛畫　兩指張開：拉近</div><div>左上角：選單、館藏、展覽管理、平面圖</div>';
   $('keysHint').style.display = ''; $('enter').textContent = isTouch ? '點一下開始' : '點一下畫面　開始參觀';
   startReady = true;
   if (!isTouch) resume();   // 如果還在使用者剛按完按鈕的時間內，就直接開始（iPad 先讓你看一下操作說明）
@@ -5056,6 +5057,10 @@ function onTap(x, y) {
   const h = tapHit(x, y);
   if (mode === 'manage') { if (h && h.painting) mgSelect(h.painting); return; }
   if (mode === 'place') { if (h) flyCam(camera.position.clone(), h.hit.point, 0.35); return; }
+  if (mode === 'walk') {   // 點到的是地板（比畫和牆都近）：點兩下就滑過去
+    const fl = floorPoint(x, y);
+    if (fl && (!h || fl.dist < h.hit.distance)) { floorTap(x, y, fl.pt); return; }
+  }
   if (mode !== 'walk' || !h) return;
   if (h.painting) {
     if (store.mode === 'viewer') openCloseup(h.painting);
@@ -5107,6 +5112,48 @@ function stepFly(dt) {
   if (f.t >= 1) { camFly = null; prevPos.copy(camera.position); }
 }
 
+// ---------- 點兩下地板：很快地滑過去（跟用圓盤走一樣會擋牆、可以穿過打通的拱門） ----------
+let lastFloorTap = null, autoWalk = null, walkRing = null;
+function floorPoint(x, y) {
+  ray.setFromCamera(new THREE.Vector2(x / innerWidth * 2 - 1, -(y / innerHeight) * 2 + 1), camera);
+  const o = ray.ray.origin, d = ray.ray.direction;
+  if (d.y > -0.03) return null;   // 往上或幾乎水平：沒點到地板
+  const t = o.y / -d.y;
+  if (t > 30) return null;
+  return { pt: o.clone().addScaledVector(d, t), dist: t };
+}
+function floorTap(x, y, pt) {
+  const now = performance.now(), L = lastFloorTap;
+  if (L && now - L.t < 400 && Math.hypot(x - L.x, y - L.y) < 50) { lastFloorTap = null; startAutoWalk(pt); }
+  else lastFloorTap = { t: now, x, y };
+}
+function startAutoWalk(pt) {
+  camFly = null;
+  if (!walkRing) {
+    walkRing = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.28, 40), new THREE.MeshBasicMaterial({ color: 0xf0d9a0, transparent: true, opacity: 0.85, depthWrite: false }));
+    walkRing.rotation.x = -Math.PI / 2; walkRing.renderOrder = 5;
+  }
+  walkRing.position.set(pt.x, 0.015, pt.z); walkRing.material.opacity = 0.85; scene.add(walkRing);
+  autoWalk = { to: new THREE.Vector3(pt.x, EYE, pt.z), d0: Math.max(0.1, Math.hypot(pt.x - camera.position.x, pt.z - camera.position.z)), t: 0, stuck: 0 };
+}
+function endAutoWalk() { autoWalk = null; if (walkRing) scene.remove(walkRing); }
+function stepAutoWalk(dt) {
+  const a = autoWalk;
+  if (mode !== 'walk' || joy.x || joy.y) { endAutoWalk(); return; }   // 動了圓盤就停，交給你自己走
+  a.t += dt;
+  const dx = a.to.x - camera.position.x, dz = a.to.z - camera.position.z, d = Math.hypot(dx, dz);
+  if (d < 0.04) { endAutoWalk(); return; }
+  const cap = Math.min(12, 3 + 40 * a.t);   // 起步慢慢加速，最快每秒 12 公尺
+  const step = Math.min(d, Math.max(1.5 * dt, Math.min(cap * dt, d * (1 - Math.exp(-6 * dt)) * 2)));
+  const bx = camera.position.x, bz = camera.position.z;
+  camera.position.x += dx / d * step; camera.position.z += dz / d * step;
+  collide();
+  const moved = Math.hypot(camera.position.x - bx, camera.position.z - bz);
+  a.stuck = moved < step * 0.3 ? a.stuck + dt : 0;
+  if (a.stuck > 0.12) { endAutoWalk(); return; }   // 被牆或柱子擋住：停在前面
+  if (walkRing) walkRing.material.opacity = 0.85 * Math.min(1, d / Math.min(1.2, a.d0));
+}
+
 // ---------- 掛畫中：下面的按鈕、兩指捏合調大小 ----------
 let ghostT = 0, ghostLate = null;
 function setPlacingW(w) {
@@ -5124,12 +5171,18 @@ function cancelPlacingTouch() {
   cancelPlacing();
   if (back === 'manage') openManage(p && p.id); else show('walk');
 }
-// 兩指捏合：放大鏡
+// 兩指捏合：整個畫面直接拉近（不是圓形放大鏡、沒有魚眼），捏回原本大小就恢復
 function pinchLens(z) {
-  if (z < LENS_MIN * 0.85) { if (lens.on) setLens(false); return; }
-  lens.zoom = clamp(z, LENS_MIN, LENS_MAX);
+  if (z <= 1.02) { if (lens.on) setLens(false); return; }
+  lens.zoom = clamp(z, 1, LENS_MAX);
   if (!lens.on) setLens(true);
-  lensSpeed();
+  lensSpeed(); applyZoom();
+}
+// 拉近就是把鏡頭的視角變窄：畫面不會變形，點畫、掛畫也照常對得準。只在參觀時有效
+function applyZoom() {
+  const z = lens.on && (mode === 'walk' || mode === 'guide') ? lens.zoom : 1;
+  const f = z > 1 ? 2 * Math.atan(Math.tan(prefs.fov * Math.PI / 360) / z) * 180 / Math.PI : prefs.fov;
+  if (Math.abs(camera.fov - f) > 1e-4) { camera.fov = f; camera.updateProjectionMatrix(); }
 }
 // 靠近門：下面出現「前往」的按鈕
 function touchFrame() {
@@ -5591,9 +5644,9 @@ function lensSpeed() { controls.pointerSpeed = prefs.sens / (lens.on ? Math.sqrt
 let lensTipped = false;
 function setLens(on) {
   if (lens.on === on) return;
-  lens.on = on; lensSpeed();
+  lens.on = on; lensSpeed(); if (isTouch) applyZoom();
   $('keyLegend').style.visibility = on ? 'hidden' : '';   // 用放大鏡時，左下角圖例先藏起來，不擋鏡片
-  if (on && !lensTipped) { lensTipped = true; toast(isTouch ? `放大鏡 ${lens.zoom.toFixed(1)} 倍　兩指張開放大、捏起來縮小，捏到底就收起來` : `放大鏡 ${lens.zoom.toFixed(1)} 倍　滾輪往前滾放大，往後滾縮小，縮到底就收起來`); }
+  if (on && !lensTipped) { lensTipped = true; toast(isTouch ? '拉近　兩指張開拉近、捏起來拉遠，捏回原本大小就恢復' : `放大鏡 ${lens.zoom.toFixed(1)} 倍　滾輪往前滾放大，往後滾縮小，縮到底就收起來`); }
 }
 // 滾輪就是放大鏡：往前滾打開並放大，往後滾縮小，縮到最小再往後滾就收起來（不用按任何鍵）
 const LENS_MIN = 1.5, LENS_MAX = 8;
@@ -6097,7 +6150,7 @@ function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
   if ((mode === 'record' || mode === 'guide') && tour && !transitioning) updateTour();
   else if ((controls.isLocked || (isTouch && (mode === 'walk' || mode === 'place'))) && !transitioning && cur) {
-    const sp = (keys[binds.run] ? 4.2 : 2.2) * prefs.speed;   // 走路 2.2、快走 4.2 公尺／秒（乘上設定裡的走路速度）
+    const sp = (keys[binds.run] ? 4.2 : isTouch ? 3.3 : 2.2) * prefs.speed;   // 走路 2.2、快走 4.2 公尺／秒（乘上設定裡的走路速度）
     let f = ((keys[binds.forward] || keys.ArrowUp) ? 1 : 0) - ((keys[binds.back] || keys.ArrowDown) ? 1 : 0) - joy.y;
     let r = ((keys[binds.right] || keys.ArrowRight) ? 1 : 0) - ((keys[binds.left] || keys.ArrowLeft) ? 1 : 0) + joy.x;
     if (f && r) { f *= Math.SQRT1_2; r *= Math.SQRT1_2; }
@@ -6116,11 +6169,13 @@ function tick() {
   if ((mode === 'walk' || mode === 'place') && !cleanUI && cur) minimapIfChanged();
   if (mode === 'map') panMapByKeys(dt);
   if (camFly && !transitioning) { if (joy.x || joy.y) camFly = null; else stepFly(dt); }
+  if (autoWalk) { if (transitioning || !cur) endAutoWalk(); else stepAutoWalk(dt); }
   if (isTouch && mode === 'walk') touchFrame();
   if (petRT && mode !== 'map') updatePets(performance.now() / 1000);
   renderer.info.reset();
   renderFrame();
-  if (lens.on && (mode === 'walk' || mode === 'guide') && cur) renderLens();
+  if (isTouch) applyZoom();
+  else if (lens.on && (mode === 'walk' || mode === 'guide') && cur) renderLens();
   hudTick();
   requestAnimationFrame(tick);
 }
