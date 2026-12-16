@@ -941,6 +941,112 @@ function scaleUV(geo, su, sv) {
   uv.needsUpdate = true; return geo;
 }
 
+// ---------- 表面細節：凹凸（法線貼圖）和光澤不均（粗糙度貼圖） ----------
+// 參考維也納藝術史博物館的畫廊和國家圖書館大廳的照片：
+//   牆是一幅幅掛上去的布（看得到接縫、有細細的橫紋、霧面），金箔凸的地方亮、凹的地方暗、光澤不均，
+//   大理石每塊的光澤略有不同、接縫比較粗糙，木紋會吃光。全部用程式畫，不用下載任何圖檔。
+// 跟 vnoise／fbm 一樣，但橫、直可以有不同的週期（做出拉長的紋路，貼圖接起來也不會有縫）
+function vnoise2(x, y, px, py, s) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const x0 = ((xi % px) + px) % px, y0 = ((yi % py) + py) % py, x1 = (x0 + 1) % px, y1 = (y0 + 1) % py;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(x0, y0, s), b = hash(x1, y0, s), c = hash(x0, y1, s), d = hash(x1, y1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm2(x, y, px, py, s, oct = 4) {
+  let t = 0, amp = 0.5, f = 1;
+  for (let i = 0; i < oct; i++) { t += amp * vnoise2(x * f, y * f, px * f, py * f, s + i * 13); amp *= 0.5; f *= 2; }
+  return t;
+}
+const grayCanvas = (size, fn) => pixelCanvas(size, (x, y, o) => { o[0] = o[1] = o[2] = clamp(fn(x, y) * 255, 0, 255); });
+// 彩色貼圖的亮度 → 高度（木紋：深色的紋路當成凹下去的溝）
+function lumaCanvas(c) {
+  const s = c.width, d = c.getContext('2d').getImageData(0, 0, s, s).data;
+  return grayCanvas(s, (x, y) => { const i = (y * s + x) * 4; return (d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11) / 255; });
+}
+// 高度圖 → 法線貼圖（每一點的斜度；燈光照上去就有凹凸的明暗）
+function normalFromHeight(hc, strength) {
+  const s = hc.width, d = hc.getContext('2d').getImageData(0, 0, s, s).data;
+  const H = (x, y) => d[((((y % s) + s) % s) * s + (((x % s) + s) % s)) * 4] / 255;
+  return pixelCanvas(s, (x, y, o) => {
+    const dx = (H(x + 1, y) - H(x - 1, y)) * strength, dy = (H(x, y + 1) - H(x, y - 1)) * strength, l = Math.hypot(dx, dy, 1);
+    o[0] = (-dx / l * 0.5 + 0.5) * 255; o[1] = (dy / l * 0.5 + 0.5) * 255; o[2] = (1 / l * 0.5 + 0.5) * 255;
+  });
+}
+const dataTex = (c, rep = 1) => { const t = tex(c, false); t.repeat.set(rep, rep); return t; };   // 法線、粗糙度：不是顏色，不做 sRGB 轉換
+const rot45 = t => { t.center.set(0.5, 0.5); t.rotation = Math.PI / 4; return t; };
+
+// 牆布：一張貼圖 = 3 公尺寬（牆的 UV 是每 3 公尺一張），分成 4 幅、每幅 75 公分
+const FAB = 512, FAB_PANELS = 4;
+function fabricCanvas() {   // 顏色：每幅布深淺略不同、橫向的粗細紗（像絲布的竹節紋）、雲狀的深淺、幅與幅之間的接縫
+  const pw = FAB / FAB_PANELS;
+  return grayCanvas(FAB, (x, y) => {
+    const panel = Math.floor(x / pw), px = x - panel * pw;
+    const tone = 0.94 + hash(panel, 3, 11) * 0.05;
+    const slub = (fbm2(x / FAB * 2, y / FAB * 96, 2, 96, 5, 3) - 0.5) * 0.07;
+    const cloud = (fbm(x / FAB * 3, y / FAB * 3, 3, 9, 3) - 0.5) * 0.06;
+    const seam = px < 1.5 || px > pw - 1.5 ? 0.8 : (px < 3.5 || px > pw - 3.5 ? 0.93 : 1);
+    return (tone + slub + cloud) * seam;
+  });
+}
+function fabricRoughCanvas() {   // 布是霧面；紗粗的地方更霧，接縫壓過的地方稍微亮一點
+  const pw = FAB / FAB_PANELS;
+  return grayCanvas(FAB, (x, y) => { const px = x % pw; return (px < 2 || px > pw - 2 ? 0.86 : 0.95) + (fbm2(x / FAB * 2, y / FAB * 96, 2, 96, 5, 3) - 0.5) * 0.1; });
+}
+// 織紋的凹凸：很細的橫紋 + 一點點顆粒，重複貼（每 50 公分一張），近看才看得出來
+const fabricBumpCanvas = () => grayCanvas(256, (x, y) => 0.5 + (fbm2(x / 256 * 3, y / 256 * 80, 3, 80, 21, 3) - 0.5) * 0.9 + (hash(x, y, 3) - 0.5) * 0.12);
+
+// 金箔：凸的地方亮、凹的地方暗（舊金箔的氧化）、光澤不均（有的地方被摸得比較亮）
+const goldHeight = () => grayCanvas(256, (x, y) => fbm(x / 256 * 4, y / 256 * 4, 4, 61, 3));   // 起伏要大塊、平緩：太細會像揉皺的錫箔紙
+const goldRoughCanvas = () => grayCanvas(256, (x, y) => 0.6 + (fbm(x / 256 * 4, y / 256 * 4, 4, 67, 4) - 0.5) * 0.9);
+const goldTintCanvas = h => { const d = h.getContext('2d').getImageData(0, 0, 256, 256).data; return grayCanvas(256, (x, y) => 0.8 + d[(y * 256 + x) * 4] / 255 * 0.22); };
+// 大理石：光澤不均（柱子、護牆板）
+const marbleRoughCanvas = () => grayCanvas(256, (x, y) => 0.7 + (fbm(x / 256 * 4, y / 256 * 4, 4, 71, 4) - 0.5) * 0.8);
+// 石材地板：每塊的光澤略有不同、接縫凹下去而且粗糙。tile = 一塊磚在貼圖上幾個像素
+function stoneExtras(tile = 256) {
+  const S = 512, j = (x, y) => Math.min(x % tile, tile - x % tile, y % tile, tile - y % tile);
+  const h = grayCanvas(S, (x, y) => { const d = j(x, y); return d < 1.5 ? 0.15 : d < 3 ? 0.55 : 0.85 + (fbm(x / S * 3, y / S * 3, 3, 81, 3) - 0.5) * 0.12; });
+  const r = grayCanvas(S, (x, y) => j(x, y) < 2.5 ? 1 : 0.42 + hash(Math.floor(x / tile), Math.floor(y / tile), 5) * 0.2 + (fbm(x / S * 4, y / S * 4, 4, 83, 4) - 0.5) * 0.45);
+  return { normalMap: dataTex(normalFromHeight(h, 4)), roughnessMap: dataTex(r), normalScale: new THREE.Vector2(0.8, 0.8) };
+}
+// 木頭：紋路當成凹溝，深色的紋路比較粗糙
+function woodExtras(c, strength = 2.5) {
+  const l = lumaCanvas(c), d = l.getContext('2d').getImageData(0, 0, l.width, l.width).data, s = l.width;
+  const r = grayCanvas(s, (x, y) => 0.8 + (0.45 - d[(y * s + x) * 4] / 255) * 0.7);
+  return { normalMap: dataTex(normalFromHeight(l, strength)), roughnessMap: dataTex(r) };
+}
+// 方塊的 UV 照實際大小算（每 s 公尺一張貼圖），而且紋路順著長邊走：細長的畫框邊條，紋路才不會被拉長或橫著走
+function boxUV(geo, s, ext) {
+  const p = geo.attributes.position, n = geo.attributes.normal, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) {
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i));
+    const axes = ax > 0.5 ? [2, 1] : ay > 0.5 ? [0, 2] : [0, 1];
+    if (ext[axes[1]] > ext[axes[0]]) axes.reverse();
+    const P = [p.getX(i), p.getY(i), p.getZ(i)];
+    uv.setXY(i, P[axes[0]] / s, P[axes[1]] / s);
+  }
+  uv.needsUpdate = true; return geo;
+}
+
+// 環境反射：用「暖色燈光、牆是這間顏色」的簡單房間，取代原本白色的攝影棚。金框、大理石、畫面的光澤才會映出紅牆和暖光
+const envCache = new Map();
+function roomEnv(wallHex) {
+  let t = envCache.get(wallHex); if (t) return t;
+  const s = new THREE.Scene();
+  const B = (c, k) => new THREE.MeshBasicMaterial({ color: new THREE.Color(c).multiplyScalar(k), side: THREE.BackSide });
+  const wallM = B(wallHex, 0.55);
+  const room = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), [wallM, wallM, B('#f1e4c8', 0.9), B('#3a3029', 0.6), wallM, wallM]);   // 右左、天花板、地板、前後
+  room.scale.set(16, 7, 10); room.position.y = 2.5; s.add(room);
+  const glow = (w, h, x, y, z, rx, k) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffe3b8').multiplyScalar(k), side: THREE.DoubleSide })); m.position.set(x, y, z); m.rotation.x = rx; s.add(m); };
+  glow(8, 3, 0, 5.9, 0, Math.PI / 2, 2.2);   // 天窗
+  for (const x of [-5, 0, 5]) { glow(1.2, 0.3, x, 4.2, -4.9, 0, 3); glow(1.2, 0.3, x, 4.2, 4.9, 0, 3); }   // 牆上的畫燈
+  t = pmrem.fromScene(s, 0.02).texture;
+  s.traverse(o => { if (o.isMesh) { o.geometry.dispose(); [].concat(o.material).forEach(m => m.dispose()); } });
+  if (envCache.size >= 4) { const [k, v] = envCache.entries().next().value; if (scene.environment !== v) { v.dispose(); envCache.delete(k); } }
+  envCache.set(wallHex, t); return t;
+}
+function useRoomEnv(R) { if (R) { const t = roomEnv(R.def.style.wall); if (scene.environment !== t) scene.environment = t; } }
+
 // ---------- 材質 ----------
 const plaster = plasterCanvas(512, 5);
 const plasterMap = tex(plaster), plasterBump = tex(plaster, false);
@@ -952,11 +1058,14 @@ const WALL_COLORS = [
   ['梅紫', '#4e2f45'], ['芥末金', '#a8833a'],
   ['暖灰', '#8c8379'], ['淺灰', '#c4c0b8'], ['米白', '#e6dccb'], ['象牙白', '#f0e9da'], ['炭黑', '#2a2826'],
 ];
-const wallMat = new THREE.MeshStandardMaterial({ color: WALL_COLORS[0][1], map: plasterMap, bumpMap: plasterBump, bumpScale: 0.4, roughness: 0.92 });
+// 牆：布面（顏色 × 每幅深淺、接縫；織紋凹凸；霧面）
+const wallMat = new THREE.MeshStandardMaterial({ color: WALL_COLORS[0][1], map: tex(fabricCanvas()), normalMap: dataTex(normalFromHeight(fabricBumpCanvas(), 1.6), 6), normalScale: new THREE.Vector2(0.45, 0.45), roughnessMap: dataTex(fabricRoughCanvas()), roughness: 1 });
 const ceilingPlaster = new THREE.MeshStandardMaterial({ color: '#efe6d4', map: plasterMap, bumpMap: plasterBump, bumpScale: 0.3, roughness: 0.9 });
-const gold = new THREE.MeshStandardMaterial({ color: '#d8b26a', metalness: 1, roughness: 0.32 });
-const goldDark = new THREE.MeshStandardMaterial({ color: '#a8823f', metalness: 1, roughness: 0.45 });
-const darkMarble = new THREE.MeshStandardMaterial({ map: tex(marbleCanvas(512, [40, 42, 40], [105, 105, 96], 17, 2, 1.8, 0.35)), roughness: 0.22 });
+const goldH = goldHeight(), goldTint = dataTex(goldTintCanvas(goldH)), goldN = dataTex(normalFromHeight(goldH, 1.2)), goldR = dataTex(goldRoughCanvas());
+const gold = new THREE.MeshStandardMaterial({ color: '#e0ba72', map: goldTint, metalness: 1, roughness: 0.55, roughnessMap: goldR, normalMap: goldN, normalScale: new THREE.Vector2(0.35, 0.35) });
+const goldDark = new THREE.MeshStandardMaterial({ color: '#ae8845', map: goldTint, metalness: 1, roughness: 0.75, roughnessMap: goldR, normalMap: goldN, normalScale: new THREE.Vector2(0.35, 0.35) });
+const marbleR = dataTex(marbleRoughCanvas());
+const darkMarble = new THREE.MeshStandardMaterial({ map: tex(marbleCanvas(512, [40, 42, 40], [105, 105, 96], 17, 2, 1.8, 0.35)), roughness: 0.3, roughnessMap: marbleR });
 // 柱子：[名稱, 底色, 紋路色, 紋路強度]
 const COLUMN_TYPES = [
   ['米白大理石', [214, 200, 176], [150, 128, 100], 0.45],
@@ -969,24 +1078,32 @@ const COLUMN_TYPES = [
 ];
 const colTexCache = {};
 const columnTex = i => colTexCache[i] ||= tex(marbleCanvas(512, COLUMN_TYPES[i][1], COLUMN_TYPES[i][2], 31 + i, 2, 2, COLUMN_TYPES[i][3]));
-const columnMarble = new THREE.MeshStandardMaterial({ map: columnTex(0), roughness: 0.18 });
+const columnMarble = new THREE.MeshStandardMaterial({ map: columnTex(0), roughness: 0.26, roughnessMap: marbleR });
 
-// 地板：用到才產生，免得開場太慢
+// 地板：用到才產生，免得開場太慢。石材：接縫凹下去、每塊光澤不同；木頭：紋路有凹凸
 const MSM = o => new THREE.MeshStandardMaterial(o);
+const stoneFloor = (canvas, rough, diag) => {
+  const x = stoneExtras(), map = tex(canvas);
+  if (diag) { rot45(map); rot45(x.normalMap); rot45(x.roughnessMap); }
+  return MSM({ map, ...x, roughness: rough });
+};
+let woodFloorX = null;
+const woodFloor = o => { const c = woodCanvas(); woodFloorX ||= woodExtras(c); return MSM({ map: tex(c), ...woodFloorX, ...o }); };
 const FLOORS = [
-  ['黑白大理石棋盤', () => MSM({ map: tex(checkerFloorCanvas()), roughness: 0.2 })],
-  ['黑白大理石斜格', () => { const t = tex(checkerFloorCanvas()); t.center.set(0.5, 0.5); t.rotation = Math.PI / 4; return MSM({ map: t, roughness: 0.2 }); }],
-  ['米白玫瑰大理石', () => MSM({ map: tex(checkerFloorCanvas([228, 218, 200], [160, 92, 80], [235, 210, 195])), roughness: 0.2 })],
-  ['米白綠大理石', () => { const t = tex(checkerFloorCanvas([228, 220, 204], [42, 70, 56], [160, 190, 170])); t.center.set(0.5, 0.5); t.rotation = Math.PI / 4; return MSM({ map: t, roughness: 0.2 }); }],
-  ['米白大理石大板', () => MSM({ map: tex(slabCanvas()), roughness: 0.22 })],
-  ['法式人字拼木地板', () => MSM({ map: tex(chevronCanvas()), roughness: 0.45 })],
-  ['直拼木地板', () => MSM({ map: tex(woodCanvas()), roughness: 0.42 })],
-  ['深色胡桃木地板', () => MSM({ map: tex(woodCanvas()), color: '#7a6658', roughness: 0.38 })],
+  ['黑白大理石棋盤', () => stoneFloor(checkerFloorCanvas(), 0.5)],
+  ['黑白大理石斜格', () => stoneFloor(checkerFloorCanvas(), 0.5, true)],
+  ['米白玫瑰大理石', () => stoneFloor(checkerFloorCanvas([228, 218, 200], [160, 92, 80], [235, 210, 195]), 0.5)],
+  ['米白綠大理石', () => stoneFloor(checkerFloorCanvas([228, 220, 204], [42, 70, 56], [160, 190, 170]), 0.5, true)],
+  ['米白大理石大板', () => stoneFloor(slabCanvas(), 0.52)],
+  ['法式人字拼木地板', () => { const c = chevronCanvas(); return MSM({ map: tex(c), ...woodExtras(c, 3), roughness: 0.6 }); }],
+  ['直拼木地板', () => woodFloor({ roughness: 0.56 })],
+  ['深色胡桃木地板', () => woodFloor({ color: '#7a6658', roughness: 0.5 })],
 ];
 const floorCache = {};
 const floorMat = i => floorCache[i] ||= FLOORS[i][1]();
 const vaultMat = new THREE.MeshStandardMaterial({ map: tex(cofferCanvas()), bumpMap: tex(cofferBumpCanvas(), false), bumpScale: 2, roughness: 0.8, side: THREE.DoubleSide });
-const doorWood = new THREE.MeshStandardMaterial({ color: '#3a2214', map: tex(woodCanvas()), roughness: 0.5 });
+const woodCan = woodCanvas(), woodX = woodExtras(woodCan);   // 門、木框共用同一份木紋和凹凸
+const doorWood = new THREE.MeshStandardMaterial({ color: '#3a2214', map: tex(woodCan), ...woodX, roughness: 0.62 });
 // 油畫筆觸的凹凸（讓投射燈在表面打出光澤）
 function brushCanvas() {
   const s = 512, c = document.createElement('canvas'); c.width = c.height = s; const g = c.getContext('2d');
@@ -1008,12 +1125,12 @@ const FINISHES = [
   ['玻璃裱框', { roughness: 0.6, clearcoat: 1, clearcoatRoughness: 0.03, bumpScale: 0 }],
 ];
 // ---------- 畫框樣式 ----------
-const woodTexShared = tex(woodCanvas());
+const woodTexShared = tex(woodCan);
 const FRAME_MATS = {
   gold, goldDark,
-  walnut: new THREE.MeshStandardMaterial({ color: '#5a3a24', map: woodTexShared, roughness: 0.45 }),
-  oak: new THREE.MeshStandardMaterial({ color: '#d8b88e', map: woodTexShared, roughness: 0.5 }),
-  black: new THREE.MeshStandardMaterial({ color: '#161412', roughness: 0.35 }),
+  walnut: new THREE.MeshStandardMaterial({ color: '#5a3a24', map: woodTexShared, ...woodX, roughness: 0.56 }),
+  oak: new THREE.MeshStandardMaterial({ color: '#d8b88e', map: woodTexShared, ...woodX, roughness: 0.62 }),
+  black: new THREE.MeshStandardMaterial({ color: '#161412', roughness: 0.5, roughnessMap: marbleR }),   // 黑漆：光澤也不是完全均勻
 };
 const matBoard = new THREE.MeshStandardMaterial({ color: '#f1ede4', roughness: 0.95 });
 const canvasSide = new THREE.MeshStandardMaterial({ color: '#e8e2d6', roughness: 0.9 });
@@ -1573,7 +1690,7 @@ function buildGroup(p, ghost = false, artW = p.artW) {
   const st = FRAME_BY_ID[p.frame], w = artW, h = artHOf(artW, p.crop);
   const g = new THREE.Group();
   const M = m => ghost ? ghostMat(m) : m;
-  const add = (bw, bh, bd, mat, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bd), M(mat)); m.position.set(x, y, z); g.add(m); };
+  const add = (bw, bh, bd, mat, x, y, z) => { const m = new THREE.Mesh(boxUV(new THREE.BoxGeometry(bw, bh, bd), mat === gold || mat === goldDark ? 0.4 : 0.6, [bw, bh, bd]), M(mat)); m.position.set(x, y, z); g.add(m); };
   const ring = (inner, width, depth, mat, z0) => {
     const W2 = w / 2 + inner, H2 = h / 2 + inner, ow = w + 2 * (inner + width);
     add(ow, width, depth, mat, 0, H2 + width / 2, z0 + depth / 2);
@@ -2275,6 +2392,7 @@ function setCurrent(R, quiet = false) {
   updateRoomLights();
   SFX.room(R);   // 換房間：回音跟著房間大小變
   for (const X of loaded) if (X.refl) X.refl.visible = X === R;   // 只有現在這間的地板會反射
+  useRoomEnv(R);   // 反射跟著這間的牆色
   if (changed && !quiet) { styleUI(); if (mode === 'walk') toast(R.def.name); }   // 只更新設定面板，不重設材質（重設會讓畫面頓一下）
 }
 // 燈：展區裡同時開著的燈數量固定（換房間時只換「哪幾盞亮」，不換數量），顯示卡就不用重新編譯，走過拱門不會卡。
@@ -2584,6 +2702,7 @@ function applySettings() {
     R.floor.material = floorMat(rs.floor);
     if (R.refl) R.refl.material.uniforms.strength.value = rs.floor >= 5 ? 0.3 : 0.5;
   }
+  useRoomEnv(cur);
   applyFinish(s.finish); pick(finEl, finEl.children[s.finish]);
   renderer.toneMappingExposure = s.exposure; $('exposure').value = s.exposure;
   spotMul = s.spots; $('spots').value = s.spots;
@@ -6344,6 +6463,36 @@ addEventListener('message', async e => {
     links: cur && Object.fromEntries(Object.entries(cur.links).map(([k, v]) => [k, v && v.room.id])),
     placing: placing && { ...placing.state, valid: placing.valid }, transitioning,
   });
+  // 驗收：從現在這間的幾個固定角度各拍一張，順便量每一格要畫多久（改材質、燈光前後拿來比）
+  if (d.dev === 'shots' && cur) {
+    const R = cur, gl = renderer.getContext(), px = new Uint8Array(4), out = [];
+    const L = (x, y, z) => toW(R, V3(x, y, z)), hx = R.Lx / 2, hz = R.Wz / 2;
+    const views = [
+      ['全景', L(-hx + 1.2, EYE, 0), L(hx, EYE + 0.5, 0)],
+      ['牆面', L(0, EYE, hz - 2.5), L(0, 2.3, -hz)],
+      ['地板', L(-hx + 1.5, 1.1, hz * 0.5), L(hx * 0.3, 0, -hz * 0.4)],
+      ['天花板', L(-hx * 0.3, EYE, 0), L(hx * 0.4, R.H, 0)],
+    ];
+    const p = paintings.find(q => roomRT(q) === R);
+    if (p) {   // 畫框特寫：站在畫的斜前方，看畫框右上角
+      const wp = new THREE.Vector3(); p.group.getWorldPosition(wp);
+      const n = R.walls[p.wall].normal.clone().applyQuaternion(R.group.quaternion), up = V3(0, 1, 0), right = up.clone().cross(n);
+      const corner = wp.clone().addScaledVector(right, p.artW * 0.5).addScaledVector(up, p.artW * 0.3);
+      views.push(['畫框', corner.clone().addScaledVector(n, 0.9).addScaledVector(right, 0.35).addScaledVector(up, -0.15), corner]);
+    }
+    const sp = camera.position.clone(), sq = camera.quaternion.clone();
+    for (const [name, pos, at] of views) {
+      camera.position.copy(pos); camera.lookAt(at); camera.updateMatrixWorld();
+      renderFrame(); renderFrame();   // 先暖身（反射、陰影第一次要建）
+      const t0 = performance.now();
+      for (let i = 0; i < 8; i++) { renderFrame(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }   // readPixels 逼顯示卡真的畫完再計時
+      const ms = (performance.now() - t0) / 8;
+      renderer.info.reset(); renderFrame();
+      out.push({ name, ms: +ms.toFixed(1), calls: renderer.info.render.calls, tris: renderer.info.render.triangles, img: renderer.domElement.toDataURL('image/jpeg', 0.88) });
+    }
+    camera.position.copy(sp); camera.quaternion.copy(sq);
+    (e.source || window).postMessage({ shots: out, room: R.def.name, quality: prefs.quality, size: [renderer.domElement.width, renderer.domElement.height] }, '*');
+  }
 });
 
 </script>

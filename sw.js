@@ -1,7 +1,7 @@
 // 讓美術館在沒有網路時也能打開（打開過一次之後）
 //   美術館本身：先上網拿最新的，4 秒拿不到就用存著的那份
 //   three.js（cdn.jsdelivr.net）：版本固定，存過就直接用
-const CACHE = 'gallery-mxnthuvw';
+const CACHE = 'gallery-mxp12xgi';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
