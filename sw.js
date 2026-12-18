@@ -1,5 +1,5 @@
 const prefix = "shiguang-" + self.registration.scope,
-  key = prefix + "-2";
+  key = prefix + "-3";
 self.oninstall = (e) =>
   e.waitUntil(
     caches
