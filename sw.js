@@ -1,5 +1,5 @@
 const prefix = "shiguang-" + self.registration.scope,
-  key = prefix + "-1";
+  key = prefix + "-2";
 self.oninstall = (e) =>
   e.waitUntil(
     caches
@@ -36,7 +36,14 @@ self.onfetch = (e) => {
   e.respondWith(
     (async () => {
       const c = await caches.open(key),
-        path = e.request.mode === "navigate" ? "./index.html" : e.request;
+        path =
+          e.request.mode === "navigate" &&
+          [
+            self.registration.scope,
+            self.registration.scope + "index.html",
+          ].includes(u.origin + u.pathname)
+            ? "./index.html"
+            : e.request;
       try {
         const res = await fetch(e.request);
         if (res.ok) await c.put(path, res.clone());
