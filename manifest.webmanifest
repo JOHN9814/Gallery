@@ -1,12 +1,12 @@
 {
-  "name": "美術館",
-  "short_name": "美術館",
+  "name": "拾光美術館",
+  "short_name": "拾光美術館",
   "lang": "zh-Hant",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0a0705",
-  "theme_color": "#0a0705",
+  "background_color": "#202621",
+  "theme_color": "#202621",
   "icons": [
     {
       "src": "icon-192.png",
